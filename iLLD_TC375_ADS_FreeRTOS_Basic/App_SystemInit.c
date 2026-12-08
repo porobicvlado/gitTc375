@@ -28,6 +28,7 @@
 /*********************************************************************************************************************/
 /*-----------------------------------------------------Includes------------------------------------------------------*/
 /*********************************************************************************************************************/
+#include <string.h>
 #include "IfxCpu.h"
 #include "IfxScuWdt.h"
 
@@ -37,12 +38,27 @@
 #include "queue.h"
 #include "MCMCAN.h"
 #include "App_SystemInit.h"
+#include "App_Rtc.h"
+
+/*********************************************************************************************************************/
+/*------------------------------------------------------Macros-------------------------------------------------------*/
+/*********************************************************************************************************************/
+
+#define RTC_DEFAULT_HOURS       1
+#define RTC_DEFAULT_MINUTES     1
+#define RTC_DEFAULT_SECONDS     1
+#define RTC_DEFAULT_DAY         1
+#define RTC_DEFAULT_MONTH       1
+#define RTC_DEFAULT_YEAR        2001
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
 /*********************************************************************************************************************/
 extern IFX_ALIGN(4) IfxCpu_syncEvent g_cpuSyncEvent;
 QueueHandle_t g_canRxQueue = NULL;
+
+static boolean g_rtcInitOk         = FALSE;
+static boolean g_rtcDefaultsLoaded = FALSE;
 
 /*********************************************************************************************************************/
 /*---------------------------------------------Function Implementations----------------------------------------------*/
@@ -77,6 +93,15 @@ static void init_drivers(void)
     /* Initialize UART module */
     init_uart();
 
+    /* Initialize I2C master (init_I2C_module) + RTC 3 Click.*/
+    g_rtcInitOk = rtc_init();
+    if (g_rtcInitOk && !rtc_time_valid())
+    {
+        /* prvo paljenje / nestanak backup napajanja -> upiši početno vreme i datum */
+        rtc_set_time(RTC_DEFAULT_HOURS, RTC_DEFAULT_MINUTES, RTC_DEFAULT_SECONDS);
+        rtc_set_date(RTC_DEFAULT_DAY, RTC_DEFAULT_MONTH, RTC_DEFAULT_YEAR);
+        g_rtcDefaultsLoaded = TRUE;
+    }
 }
 
 /* System initialization task */
@@ -103,9 +128,23 @@ void task_system_init(void *arg)
     xTaskCreate(task_can_rx, "CAN_RX", 1024, NULL, tskIDLE_PRIORITY + 4, NULL);
     xTaskCreate(task_uart_rx,  "UART_RX", 1024, NULL, tskIDLE_PRIORITY + 6, NULL);
     xTaskCreate(task_uart_tx,  "UART_TX", 1024, NULL, tskIDLE_PRIORITY + 7, NULL);
-    
+
     const char *testMsg = "UART TX OK\r\n";
     uart_send_string(testMsg);
+
+    /* RTC status */
+    if (!g_rtcInitOk)
+    {
+        uart_send_string("RTC: init failed (no ACK)\r\n");
+    }
+    else if (g_rtcDefaultsLoaded)
+    {
+        uart_send_string("RTC: time was not set, defaults loaded\r\n");
+    }
+    else
+    {
+        uart_send_string("RTC OK\r\n");
+    }
 
     /* Delete self - initialization task is no longer needed */
     vTaskDelete(NULL);

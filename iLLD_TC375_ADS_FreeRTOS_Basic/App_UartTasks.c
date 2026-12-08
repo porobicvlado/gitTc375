@@ -5,6 +5,7 @@
 #include "Asclin/Asc/IfxAsclin_Asc.h"
 #include "IfxAsclin_PinMap.h"
 #include "App_Config.h"
+#include "App_Rtc.h"
 
 /*-------------------------------------------------- Globals -----------------------------------------------------*/
 SemaphoreHandle_t g_uartRxSem   = NULL;
@@ -36,6 +37,9 @@ void init_uart(void)
     IfxAsclin_Asc_initModuleConfig(&ascConfig, UART_MODULE);
 
     ascConfig.baudrate.baudrate = (float32)UART_BAUDRATE;
+    ascConfig.baudrate.oversampling         = IfxAsclin_OversamplingFactor_16;
+    ascConfig.bitTiming.medianFilter        = IfxAsclin_SamplesPerBit_three;
+    ascConfig.bitTiming.samplePointPosition = IfxAsclin_SamplePointPosition_8;
 
     const IfxAsclin_Asc_Pins pins = {
         NULL_PTR, IfxPort_InputMode_pullUp,
@@ -61,10 +65,13 @@ IFX_INTERRUPT(UART0_RxISR, 0, ISR_PRIORITY_UART_RX);
 void UART0_RxISR(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    uint8_t ch = (uint8_t)IfxAsclin_readRxData(UART_MODULE);
 
+    while (UART_MODULE->RXFIFOCON.B.FILL > 0)
+    {
+        uint8_t ch = (uint8_t)IfxAsclin_readRxData(UART_MODULE);
+        uart_rx_buffer_push(ch);
+    }
     IfxAsclin_clearRxFifoFillLevelFlag(UART_MODULE);
-    uart_rx_buffer_push(ch);
 
     xSemaphoreGiveFromISR(g_uartRxSem, &xHigherPriorityTaskWoken);
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -205,10 +212,45 @@ void uart_send_uint(uint32 value)
     uart_send_msg(buf, idx);
 }
 
+static boolean parse_uint(const char **p, unsigned *out)
+{
+    unsigned v = 0;
+
+    if ((**p < '0') || (**p > '9'))
+    {
+        return FALSE;
+    }
+    while ((**p >= '0') && (**p <= '9'))
+    {
+        v = v * 10u + (unsigned)(**p - '0');
+        (*p)++;
+    }
+    *out = v;
+    return TRUE;
+}
+
 void uart_process_command(const char *cmd)
 {
     static const char prefix[] = "testvar=";
     const size_t prefixLen = sizeof(prefix) - 1u;
+
+    {
+            char   dbg[UART_TX_MSG_MAX_LEN];
+            size_t i = 0;
+
+            while (cmd[i] != '\0')
+            {
+                size_t j;
+                int    k = snprintf(dbg, sizeof(dbg), "HEX:");
+
+                for (j = 0; (j < 16u) && (cmd[i] != '\0'); j++, i++)
+                {
+                    k += snprintf(dbg + k, sizeof(dbg) - (size_t)k, " %02X", (unsigned)(uint8)cmd[i]);
+                }
+                k += snprintf(dbg + k, sizeof(dbg) - (size_t)k, "\r\n");
+                uart_send_msg(dbg, (uint16_t)k);
+            }
+        }
 
     if (strncmp(cmd, prefix, prefixLen) == 0)
     {
@@ -238,4 +280,49 @@ void uart_process_command(const char *cmd)
             uart_send_msg(resp, (uint16_t)n);
         }
     }
+    else if (strcmp(cmd, "get_time") == 0)
+    {
+        rtc_print_time();
+    }
+    else if (strcmp(cmd, "get_date") == 0)
+    {
+        rtc_print_date();
+    }
+    else if (strncmp(cmd, "set_time=", 9) == 0)          /* set_time=HH:MM:SS */
+    {
+        const char *p = cmd + 9;
+        unsigned h, m, s;
+
+        if (parse_uint(&p, &h) && (*p++ == ':') &&
+            parse_uint(&p, &m) && (*p++ == ':') &&
+            parse_uint(&p, &s) && (h < 24) && (m < 60) && (s < 60))
+        {
+            rtc_set_time((uint8)h, (uint8)m, (uint8)s);
+            rtc_print_time();
+        }
+        else
+        {
+            uart_send_string("ERR: set_time=HH:MM:SS\r\n");
+        }
+    }
+    else if (strncmp(cmd, "set_date=", 9) == 0)          /* set_date=DD.MM.YYYY */
+    {
+        const char *p = cmd + 9;
+        unsigned d, mo, y;
+
+        if (parse_uint(&p, &d) && (*p++ == '.') &&
+            parse_uint(&p, &mo) && (*p++ == '.') &&
+            parse_uint(&p, &y) && rtc_set_date((uint8)d, (uint8)mo, (uint16)y))
+        {
+            rtc_print_date();
+        }
+        else
+        {
+            uart_send_string("ERR: set_date=DD.MM.YYYY\r\n");
+        }
+    }
+    else if (strcmp(cmd, "regs") == 0)
+        {
+            rtc_print_regs();
+        }
 }
