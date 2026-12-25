@@ -45,6 +45,8 @@ void updateTime(TimeData_t *time)
 /* CAN TX Task - Sends Counter and Time every second */
 void task_can_tx(void *arg)
 {
+    (void)arg;
+
     while (1)
     {
         /* Update time (increment every second) */
@@ -66,6 +68,8 @@ void task_can_tx(void *arg)
 void task_can_rx(void *arg)
 {
     CanRxMessage_forward_t rxMessage;
+
+    (void)arg;
 
     while (1)
     {

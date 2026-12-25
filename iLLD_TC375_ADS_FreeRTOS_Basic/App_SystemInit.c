@@ -51,6 +51,9 @@
 #define RTC_DEFAULT_MONTH       1
 #define RTC_DEFAULT_YEAR        2001
 
+#define RTC_OSC_STARTUP_MS      1000u       /* wait for RTC oscillator start-up after writing defaults */
+#define RTC_DEFAULTS_RETRIES    3u          /* max attempts to write defaults and start the oscillator */
+
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
 /*********************************************************************************************************************/
@@ -59,6 +62,7 @@ QueueHandle_t g_canRxQueue = NULL;
 
 static boolean g_rtcInitOk         = FALSE;
 static boolean g_rtcDefaultsLoaded = FALSE;
+static boolean g_rtcDefaultsFailed = FALSE;
 
 /*********************************************************************************************************************/
 /*---------------------------------------------Function Implementations----------------------------------------------*/
@@ -80,8 +84,33 @@ void hw_init_minimal(void)
     IfxCpu_waitEvent(&g_cpuSyncEvent, 1);
 }
 
-/* Initialize all drivers and peripherals */
-static void init_drivers(void)
+/* Write default time/date and verify that the RTC is counting.
+ * Right after cold power-up the RTC oscillator is not ready yet, so the first write does not start it
+ * (OF is set again and the time stays frozen). Writing again after the start-up time works. */
+static boolean rtc_load_defaults(void)
+{
+    uint8 attempt;
+
+    for (attempt = 0; attempt < RTC_DEFAULTS_RETRIES; attempt++)
+    {
+        if (rtc_set_time(RTC_DEFAULT_HOURS, RTC_DEFAULT_MINUTES, RTC_DEFAULT_SECONDS) &&
+            rtc_set_date(RTC_DEFAULT_DAY, RTC_DEFAULT_MONTH, RTC_DEFAULT_YEAR))
+        {
+            vTaskDelay(pdMS_TO_TICKS(RTC_OSC_STARTUP_MS));
+
+            if (rtc_is_running())
+            {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+/* Initialize all drivers, peripherals and external devices.
+ * NOTE: everything used by application tasks must be ready BEFORE the first call that can block
+ * (RTC/I2C uses vTaskDelay, which lets lower priority tasks run). */
+static void init_drivers_and_devices(void)
 {
     #if (CAN_MODE != LOOPBACK)
     /* Initialize CAN transceiver (P20.6 - STB pin) */
@@ -90,24 +119,31 @@ static void init_drivers(void)
 
     /* Initialize MCMCAN module */
     initMcmcan();
+
+    /* Initialize RX message structure */
+    IfxCan_Can_initMessage(&g_mcmcan.rxMsg);
+    memset((void *)(&g_mcmcan.rxData[0]), INVALID_RX_DATA_VALUE, MAXIMUM_CAN_DATA_PAYLOAD * sizeof(uint32));
+
     /* Initialize UART module */
     init_uart();
 
-    /* Initialize I2C master (init_I2C_module) + RTC 3 Click.*/
+    /* Initialize I2C master (init_I2C_module) + RTC 3 Click - may block (vTaskDelay on NAK) */
     g_rtcInitOk = rtc_init();
+
+    /* First power-up / loss of backup supply -> write initial time and date and make sure the RTC counts */
     if (g_rtcInitOk && !rtc_time_valid())
     {
-        /* prvo paljenje / nestanak backup napajanja -> upiši početno vreme i datum */
-        rtc_set_time(RTC_DEFAULT_HOURS, RTC_DEFAULT_MINUTES, RTC_DEFAULT_SECONDS);
-        rtc_set_date(RTC_DEFAULT_DAY, RTC_DEFAULT_MONTH, RTC_DEFAULT_YEAR);
-        g_rtcDefaultsLoaded = TRUE;
+        g_rtcDefaultsLoaded = rtc_load_defaults();
+        g_rtcDefaultsFailed = !g_rtcDefaultsLoaded;
     }
 }
 
-/* System initialization task */
+/* System initialization task (highest priority - executed before all other tasks) */
 void task_system_init(void *arg)
 {
+    (void)arg;
 
+    /* Create RTOS objects first - they must exist before anything that can block */
     /* Create CAN RX Queue */
     g_canRxQueue = xQueueCreate(CAN_RX_QUEUE_LENGTH, sizeof(CanRxMessage_t));
     /* Create Uart Rx Semaphore and TX Queue */
@@ -115,19 +151,7 @@ void task_system_init(void *arg)
     g_uartTxQueue = xQueueCreate(UART_TX_QUEUE_LENGTH, sizeof(UartTxMsg_t));
 
     /* Full system initialization */
-    init_drivers();
-
-    /* Initialize RX message structure */
-    IfxCan_Can_initMessage(&g_mcmcan.rxMsg);
-    memset((void *)(&g_mcmcan.rxData[0]), INVALID_RX_DATA_VALUE, MAXIMUM_CAN_DATA_PAYLOAD * sizeof(uint32));
-
-    /* Create application tasks */
-    xTaskCreate(task_app_led1, "LED1", 512, NULL, tskIDLE_PRIORITY + 1, NULL);
-    xTaskCreate(task_app_led2, "LED2", 1024, NULL, tskIDLE_PRIORITY + 2, NULL);
-    xTaskCreate(task_can_tx, "CAN_TX", 1024, NULL, tskIDLE_PRIORITY + 3, NULL);
-    xTaskCreate(task_can_rx, "CAN_RX", 1024, NULL, tskIDLE_PRIORITY + 4, NULL);
-    xTaskCreate(task_uart_rx,  "UART_RX", 1024, NULL, tskIDLE_PRIORITY + 6, NULL);
-    xTaskCreate(task_uart_tx,  "UART_TX", 1024, NULL, tskIDLE_PRIORITY + 7, NULL);
+    init_drivers_and_devices();
 
     const char *testMsg = "UART TX OK\r\n";
     uart_send_string(testMsg);
@@ -136,6 +160,10 @@ void task_system_init(void *arg)
     if (!g_rtcInitOk)
     {
         uart_send_string("RTC: init failed (no ACK)\r\n");
+    }
+    else if (g_rtcDefaultsFailed)
+    {
+        uart_send_string("RTC: defaults written, but oscillator not running\r\n");
     }
     else if (g_rtcDefaultsLoaded)
     {

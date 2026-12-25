@@ -34,6 +34,7 @@
 #include "Ifx_Types.h"
 #include "IfxPort_PinMap.h"
 #include "Port/Io/IfxPort_Io.h"
+#include "FreeRTOS.h"
 #include "App_UartTasks.h"
 
 /*********************************************************************************************************************/
@@ -42,8 +43,17 @@
 #define LED_1                   IfxPort_P00_5       /* Port/Pin for LED 1                                            */
 #define LED_2                   IfxPort_P00_6       /* Port/Pin for LED 2                                            */
 #define BUTTON_1                IfxPort_P00_7       /* Port/Pin for BUTTON 1 - Not directly used in this example     */
-#define ISR_PRIORITY_UART_RX    41
-#define ISR_PRIORITY_UART_TX    40
+#define ISR_PRIORITY_UART_RX    14
+#define ISR_PRIORITY_UART_TX    15
+
+/* Task priorities: SYS_INIT has the highest priority, so it is executed before all other tasks */
+#define TASK_PRIO_SYS_INIT      (configMAX_PRIORITIES - 1)
+#define TASK_PRIO_LED1          (tskIDLE_PRIORITY + 1)
+#define TASK_PRIO_LED2          (tskIDLE_PRIORITY + 2)
+#define TASK_PRIO_CAN_TX        (tskIDLE_PRIORITY + 3)
+#define TASK_PRIO_CAN_RX        (tskIDLE_PRIORITY + 4)
+#define TASK_PRIO_UART_RX       (tskIDLE_PRIORITY + 5)
+#define TASK_PRIO_UART_TX       (tskIDLE_PRIORITY + 6)
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/

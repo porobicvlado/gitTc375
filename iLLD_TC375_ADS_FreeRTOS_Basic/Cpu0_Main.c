@@ -38,8 +38,17 @@
 #include "IfxCpu.h"
 
 #include "App_Config.h"
+#include "App_UartTasks.h"
 #include "FreeRTOS.h"
 #include "task.h"
+
+/*********************************************************************************************************************/
+/*------------------------------------------------------Macros-------------------------------------------------------*/
+/*********************************************************************************************************************/
+/* SYS_INIT (configMAX_PRIORITIES - 1) must be strictly above all application tasks (tskIDLE_PRIORITY + 1..6) */
+#if (configMAX_PRIORITIES < 8)
+#error "configMAX_PRIORITIES must be >= 8"
+#endif
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
@@ -53,20 +62,23 @@ void core0_main(void)
 {
     /* Low-level HW init (interrupts, watchdog, CPU sync) */
     hw_init_minimal();
-    
-    /* Create system initialization task with high priority */
-    xTaskCreate(
-        task_system_init,
-        "SYS_INIT",
-        1024,
-        NULL,
-        tskIDLE_PRIORITY + 3,
-        NULL
-    );
+
+    /* Create system initialization task with the highest priority (executed before all other tasks) */
+    xTaskCreate(task_system_init, "SYS_INIT", 1024, NULL, TASK_PRIO_SYS_INIT, NULL);
+
+    /* Create application tasks.
+     * xTaskCreate() only allocates the TCB/stack and sets the task function - the tasks start running
+     * after vTaskStartScheduler(), and SYS_INIT runs first because it has the highest priority. */
+    xTaskCreate(task_app_led1, "LED1",    512,  NULL, TASK_PRIO_LED1,    NULL);
+    xTaskCreate(task_app_led2, "LED2",    1024, NULL, TASK_PRIO_LED2,    NULL);
+    xTaskCreate(task_can_tx,   "CAN_TX",  1024, NULL, TASK_PRIO_CAN_TX,  NULL);
+    xTaskCreate(task_can_rx,   "CAN_RX",  1024, NULL, TASK_PRIO_CAN_RX,  NULL);
+    xTaskCreate(task_uart_rx,  "UART_RX", 1024, NULL, TASK_PRIO_UART_RX, NULL);
+    xTaskCreate(task_uart_tx,  "UART_TX", 1024, NULL, TASK_PRIO_UART_TX, NULL);
 
     /* Start the scheduler */
     vTaskStartScheduler();
-    
+
     /* Should never get here */
     while (1)
     {

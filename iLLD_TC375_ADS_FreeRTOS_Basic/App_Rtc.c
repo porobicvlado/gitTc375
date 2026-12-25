@@ -10,6 +10,10 @@
 #include "task.h"
 #include "App_UartTasks.h"
 
+#define RTC_RAW_REG_COUNT   7u                  /* seconds .. year (0x00 - 0x06) */
+#define RTC_STOP_BIT        0x80u               /* reg 0x00, bit 7               */
+#define RTC_OF_BIT          0x80u               /* reg 0x01, bit 7               */
+
 static rtc3_t  g_rtc3;
 static boolean g_rtcValid = FALSE;
 
@@ -38,6 +42,25 @@ static uint8 calc_dow(uint8 d, uint8 m, uint16 y)
     return (w == 0) ? 7 : w;
 }
 
+/* TRUE if both nibbles are valid BCD digits (0-9) */
+static boolean bcd_ok(uint8 v)
+{
+    return (((v & 0x0Fu) <= 9u) && ((v >> 4) <= 9u)) ? TRUE : FALSE;
+}
+
+/* Raw register check: all time/date fields must be valid BCD (control bits masked out).
+ * Without this, garbage like 0x0F would decode to "15" and be accepted as a valid value. */
+static boolean raw_regs_bcd_ok(const uint8 *r)
+{
+    return (bcd_ok(r[0] & 0x7Fu) &&             /* seconds      (bit7 = STOP)           */
+            bcd_ok(r[1] & 0x7Fu) &&             /* minutes      (bit7 = OF)             */
+            bcd_ok(r[2] & 0x3Fu) &&             /* hours        (bit7/6 = CENT_EN/CENT) */
+            bcd_ok(r[3] & 0x07u) &&             /* day of week                          */
+            bcd_ok(r[4] & 0x3Fu) &&             /* day                                  */
+            bcd_ok(r[5] & 0x1Fu) &&             /* month                                */
+            bcd_ok(r[6])) ? TRUE : FALSE;       /* year                                 */
+}
+
 /* Range checks on already decoded (BCD -> decimal) values */
 static boolean time_fields_ok(const rtc3_t *c)
 {
@@ -58,21 +81,41 @@ static boolean date_fields_ok(const rtc3_t *c)
                                               (uint16)(2000u + c->date.date_year))) ? TRUE : FALSE;
 }
 
-boolean rtc_init(void)
+/* Read STOP/OF flags directly from the chip. Returns FALSE on I2C error. */
+static boolean read_run_flags(boolean *running)
 {
     uint8 raw[2] = {0, 0};
+
+    if (rtc3_generic_read(&g_rtc3, RTC3_REG_TIME_SEC, raw, 2) != RTC3_OK)
+    {
+        return FALSE;
+    }
+    *running = (((raw[0] & RTC_STOP_BIT) == 0) && ((raw[1] & RTC_OF_BIT) == 0)) ? TRUE : FALSE;
+    return TRUE;
+}
+
+boolean rtc_init(void)
+{
+    uint8 raw[RTC_RAW_REG_COUNT] = {0, 0, 0, 0, 0, 0, 0};
 
     if (rtc3_init(&g_rtc3) != RTC3_OK)
     {
         return FALSE;
     }
 
-    /* valid only if STOP (bit7 @0x00) and OF (bit7 @0x01) are both 0 */
-    if (rtc3_generic_read(&g_rtc3, RTC3_REG_TIME_SEC, raw, 2) != RTC3_OK)
+    if (rtc3_generic_read(&g_rtc3, RTC3_REG_TIME_SEC, raw, RTC_RAW_REG_COUNT) != RTC3_OK)
     {
         return FALSE;
     }
-    g_rtcValid = (((raw[0] & 0x80) == 0) && ((raw[1] & 0x80) == 0)) ? TRUE : FALSE;
+
+    /* valid only if STOP (bit7 @0x00) and OF (bit7 @0x01) are both 0 ... */
+    g_rtcValid = (((raw[0] & RTC_STOP_BIT) == 0) && ((raw[1] & RTC_OF_BIT) == 0)) ? TRUE : FALSE;
+
+    /* ... and all fields are valid BCD (random content after loss of backup supply) */
+    if (!raw_regs_bcd_ok(raw))
+    {
+        g_rtcValid = FALSE;
+    }
 
     /* time and date must also be in range, otherwise they are treated as not set */
     if ((rtc3_get_time(&g_rtc3) != RTC3_OK) || (rtc3_get_date(&g_rtc3) != RTC3_OK))
@@ -91,24 +134,41 @@ boolean rtc_time_valid(void)
     return g_rtcValid;
 }
 
-void rtc_set_time(uint8 hours, uint8 minutes, uint8 seconds)
+/* TRUE = oscillator running (STOP = 0, OF = 0). If not running, time is marked as not valid. */
+boolean rtc_is_running(void)
 {
+    boolean running = FALSE;
+
+    if (!read_run_flags(&running) || !running)
+    {
+        g_rtcValid = FALSE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+boolean rtc_set_time(uint8 hours, uint8 minutes, uint8 seconds)
+{
+    boolean ok;
+
     if ((hours > 23) || (minutes > 59) || (seconds > 59))
     {
-        return;
+        return FALSE;
     }
-
-    rtc3_set_counting(&g_rtc3, 0);                      /* stop counting  */
 
     g_rtc3.time.time_hours   = hours;
     g_rtc3.time.time_minutes = minutes;
     g_rtc3.time.time_seconds = seconds;
-    if (rtc3_set_time(&g_rtc3) == RTC3_OK)
+
+    ok = (rtc3_set_counting(&g_rtc3, 0) == RTC3_OK) &&          /* stop counting           */
+         (rtc3_set_time(&g_rtc3) == RTC3_OK) &&                 /* also clears STOP and OF */
+         (rtc3_set_counting(&g_rtc3, 1) == RTC3_OK);            /* start counting          */
+
+    if (ok)
     {
         g_rtcValid = TRUE;
     }
-
-    rtc3_set_counting(&g_rtc3, 1);                      /* start counting */
+    return ok;
 }
 
 boolean rtc_set_date(uint8 date, uint8 month, uint16 year)
@@ -129,11 +189,19 @@ boolean rtc_set_date(uint8 date, uint8 month, uint16 year)
  * (so it does not get interleaved with output from other tasks) */
 void rtc_print_time(void)
 {
-    char buf[UART_TX_MSG_MAX_LEN];
+    char    buf[UART_TX_MSG_MAX_LEN];
+    boolean running = FALSE;
 
-    if (rtc3_get_time(&g_rtc3) != RTC3_OK)
+    if ((rtc3_get_time(&g_rtc3) != RTC3_OK) || !read_run_flags(&running))
     {
         uart_send_string("RTC: I2C error\r\n");
+        return;
+    }
+    if (!running)
+    {
+        /* rtc3_get_time() masks STOP/OF - without this check a frozen time would look valid */
+        g_rtcValid = FALSE;
+        uart_send_string("RTC: oscillator stopped, use set_time=HH:MM:SS\r\n");
         return;
     }
     if (!time_fields_ok(&g_rtc3))
@@ -179,10 +247,10 @@ void rtc_print_date(void)
 /* Diagnostics: raw registers 0x00..0x06 in hexadecimal */
 void rtc_print_regs(void)
 {
-    uint8 r[7] = {0, 0, 0, 0, 0, 0, 0};
+    uint8 r[RTC_RAW_REG_COUNT] = {0, 0, 0, 0, 0, 0, 0};
     char  buf[UART_TX_MSG_MAX_LEN];
 
-    if (rtc3_generic_read(&g_rtc3, RTC3_REG_TIME_SEC, r, 7) != RTC3_OK)
+    if (rtc3_generic_read(&g_rtc3, RTC3_REG_TIME_SEC, r, RTC_RAW_REG_COUNT) != RTC3_OK)
     {
         uart_send_string("RTC: I2C error\r\n");
         return;

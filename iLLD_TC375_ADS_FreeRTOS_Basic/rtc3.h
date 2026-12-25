@@ -23,14 +23,15 @@
 /*!
  * \file
  *
- * \brief RTC 3 Click driver (BQ32000), prilagođen za Infineon AURIX (iLLD IfxI2c_I2c) + FreeRTOS.
- *        Izvedeno iz MikroE rtc3 drajvera: MikroSDK HAL pozivi zamenjeni iLLD pozivima.
+ * \brief RTC 3 Click driver (BQ32000), adapted for Infineon AURIX (iLLD IfxI2c_I2c) + FreeRTOS.
+ *        Derived from the MikroE rtc3 driver: MikroSDK HAL calls replaced with iLLD calls.
  */
 
 #ifndef RTC3_H
 #define RTC3_H
 
 #include <stdint.h>
+#include "I2c/I2c/IfxI2c_I2c.h"
 
 /* Slave address (7-bit) */
 #define RTC3_I2C_ADDRESS                    0x68
@@ -87,8 +88,9 @@ typedef struct
 /* Click ctx object */
 typedef struct
 {
-    date_data_t date;
-    time_data_t time;
+    IfxI2c_I2c_Device i2c_dev;  /* I2C slave device handle (BQ32000, 0x68) - initialized in rtc3_init() */
+    date_data_t       date;
+    time_data_t       time;
 
 } rtc3_t;
 
@@ -97,15 +99,15 @@ extern "C"{
 #endif
 
 /**
- * Calls init_I2C_module() (I2C master), creates the slave handle for 0x68 and the mutex,
+ * Calls init_I2C_module() (I2C master), creates the slave handle for 0x68 in ctx->i2c_dev and the mutex,
  * checks that the chip responds. Must be called from task context (scheduler running).
  */
 int8_t rtc3_init ( rtc3_t *ctx );
 
-/** Write len bytes starting at register reg (len <= 7). */
+/** Write len bytes starting at register reg (len <= 7), using ctx->i2c_dev. */
 int8_t rtc3_generic_write ( rtc3_t *ctx, uint8_t reg, uint8_t *data_buf, uint8_t len );
 
-/** Read len bytes starting at register reg. */
+/** Read len bytes starting at register reg, using ctx->i2c_dev. */
 int8_t rtc3_generic_read ( rtc3_t *ctx, uint8_t reg, uint8_t *data_buf, uint8_t len );
 
 /** Enable/Disable counting: 1 = start (STOP bit = 0), 0 = stop (STOP bit = 1). */

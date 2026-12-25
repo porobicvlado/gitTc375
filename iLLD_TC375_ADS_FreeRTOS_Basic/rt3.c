@@ -25,7 +25,7 @@
  *
  * RTC 3 Click driver (BQ32000), adapted for Infineon AURIX (iLLD IfxI2c_I2c) + FreeRTOS.
  * The I2C master is brought up in init_I2C_module() (I2C_Read_Ext_Device.c, unchanged);
- * this file only creates the slave handle for the BQ32000 on the same master handle.
+ * this file only creates the slave handle for the BQ32000 (stored in ctx->i2c_dev) on the same master handle.
  */
 
 #include "rtc3.h"
@@ -43,8 +43,7 @@
 /* Defined in I2C_Read_Ext_Device.c (its header has no extern declaration) */
 extern IfxI2c_I2c g_i2cHandle;
 
-static IfxI2c_I2c_Device g_i2cDevRtc;               /* slave device: BQ32000 (0x68)        */
-static SemaphoreHandle_t g_rtc3Mutex = NULL;
+static SemaphoreHandle_t g_rtc3Mutex = NULL;        /* protects the shared I2C bus         */
 
 /* ------------------------------------------------------------- BCD helpers */
 
@@ -60,36 +59,36 @@ static uint8_t bcd_to_dec ( uint8_t v )
 
 /* ------------------------------------------------- I2C (Infineon example) */
 
-/* NAK retry loop from the Infineon example, but with a timeout and vTaskDelay(1)
+/* NAK retry loop from the Infineon example, but with a timeout and vTaskDelay(pdMS_TO_TICKS(1))
  * instead of an endless busy-wait */
-static boolean poll_write ( uint8 *buf, Ifx_SizeT len )
+static boolean poll_write ( IfxI2c_I2c_Device *dev, uint8 *buf, Ifx_SizeT len )
 {
     TickType_t        start = xTaskGetTickCount( );
     IfxI2c_I2c_Status st;
 
-    while ( ( st = IfxI2c_I2c_write( &g_i2cDevRtc, buf, len ) ) == IfxI2c_I2c_Status_nak )
+    while ( ( st = IfxI2c_I2c_write( dev, buf, len ) ) == IfxI2c_I2c_Status_nak )
     {
         if ( ( xTaskGetTickCount( ) - start ) > RTC3_I2C_TIMEOUT )
         {
             return FALSE;
         }
-        vTaskDelay( 1 );
+        vTaskDelay( pdMS_TO_TICKS( 1 ) );
     }
     return ( st == IfxI2c_I2c_Status_ok ) ? TRUE : FALSE;
 }
 
-static boolean poll_read ( uint8 *buf, Ifx_SizeT len )
+static boolean poll_read ( IfxI2c_I2c_Device *dev, uint8 *buf, Ifx_SizeT len )
 {
     TickType_t        start = xTaskGetTickCount( );
     IfxI2c_I2c_Status st;
 
-    while ( ( st = IfxI2c_I2c_read( &g_i2cDevRtc, buf, len ) ) == IfxI2c_I2c_Status_nak )
+    while ( ( st = IfxI2c_I2c_read( dev, buf, len ) ) == IfxI2c_I2c_Status_nak )
     {
         if ( ( xTaskGetTickCount( ) - start ) > RTC3_I2C_TIMEOUT )
         {
             return FALSE;
         }
-        vTaskDelay( 1 );
+        vTaskDelay( pdMS_TO_TICKS( 1 ) );
     }
     return ( st == IfxI2c_I2c_Status_ok ) ? TRUE : FALSE;
 }
@@ -100,6 +99,11 @@ int8_t rtc3_init ( rtc3_t *ctx )
 {
     uint8_t probe = 0;
 
+    if ( ctx == NULL )
+    {
+        return RTC3_ERROR;
+    }
+
     /* 1) Infineon: I2C0 master (P13.1/P13.2, 400 kHz) - code from the example, unchanged */
     init_I2C_module( );
 
@@ -107,7 +111,7 @@ int8_t rtc3_init ( rtc3_t *ctx )
     IfxI2c_I2c_deviceConfig i2cDeviceConfig;
     IfxI2c_I2c_initDeviceConfig( &i2cDeviceConfig, &g_i2cHandle );
     i2cDeviceConfig.deviceAddress = RTC3_I2C_ADDRESS << 1;      /* 7-bit address, bit 0 is R/W */
-    IfxI2c_I2c_initDevice( &g_i2cDevRtc, &i2cDeviceConfig );
+    IfxI2c_I2c_initDevice( &ctx->i2c_dev, &i2cDeviceConfig );
 
     if ( g_rtc3Mutex == NULL )
     {
@@ -135,9 +139,7 @@ int8_t rtc3_generic_write ( rtc3_t *ctx, uint8_t reg, uint8_t *data_buf, uint8_t
     uint8_t cnt;
     boolean ok = FALSE;
 
-    ( void )ctx;
-
-    if ( len > RTC3_MAX_WRITE_LEN )
+    if ( ( ctx == NULL ) || ( len > RTC3_MAX_WRITE_LEN ) )
     {
         return RTC3_ERROR;
     }
@@ -150,7 +152,7 @@ int8_t rtc3_generic_write ( rtc3_t *ctx, uint8_t reg, uint8_t *data_buf, uint8_t
 
     if ( ( g_rtc3Mutex != NULL ) && ( xSemaphoreTake( g_rtc3Mutex, RTC3_MUTEX_TIMEOUT ) == pdTRUE ) )
     {
-        ok = poll_write( tx_buf, ( Ifx_SizeT )( len + 1 ) );
+        ok = poll_write( &ctx->i2c_dev, tx_buf, ( Ifx_SizeT )( len + 1 ) );
         xSemaphoreGive( g_rtc3Mutex );
     }
 
@@ -161,12 +163,15 @@ int8_t rtc3_generic_read ( rtc3_t *ctx, uint8_t reg, uint8_t *data_buf, uint8_t 
 {
     boolean ok = FALSE;
 
-    ( void )ctx;
+    if ( ctx == NULL )
+    {
+        return RTC3_ERROR;
+    }
 
     if ( ( g_rtc3Mutex != NULL ) && ( xSemaphoreTake( g_rtc3Mutex, RTC3_MUTEX_TIMEOUT ) == pdTRUE ) )
     {
         /* write(register address) then read(len), as in the Infineon example */
-        ok = poll_write( &reg, 1 ) && poll_read( data_buf, ( Ifx_SizeT )len );
+        ok = poll_write( &ctx->i2c_dev, &reg, 1 ) && poll_read( &ctx->i2c_dev, data_buf, ( Ifx_SizeT )len );
         xSemaphoreGive( g_rtc3Mutex );
     }
 

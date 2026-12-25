@@ -61,7 +61,6 @@ IFX_INTERRUPT(SCUERU_Int0_Handler, 0, ISR_PRIORITY_SCUERU_INT0)
     portYIELD_FROM_ISR(externalIsrTriggered);
 }
 
-
 /* Initialization function for LED2 app */
 static void app_init(void)
 {
@@ -100,6 +99,8 @@ static void app_init(void)
 /* Task which runs the LED2 app */
 void task_app_led2(void *arg)
 {
+    (void)arg;
+
     g_AppTaskHandle = xTaskGetCurrentTaskHandle();
 
     app_init();

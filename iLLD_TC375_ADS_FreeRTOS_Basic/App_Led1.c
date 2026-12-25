@@ -59,6 +59,8 @@ static void app_init(void)
 /* Task which runs the LED1 app */
 void task_app_led1(void *arg)
 {
+    (void)arg;
+
     app_init();
 
     while (1)
