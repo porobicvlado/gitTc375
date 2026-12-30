@@ -6,6 +6,7 @@
 #include "IfxAsclin_PinMap.h"
 #include "App_Config.h"
 #include "App_Rtc.h"
+#include "eeprom5.h"
 
 /*-------------------------------------------------- Globals -----------------------------------------------------*/
 SemaphoreHandle_t g_uartRxSem   = NULL;
@@ -26,9 +27,14 @@ static char    g_cmdBuf[UART_CMD_BUF_SIZE];
 static uint8_t g_cmdLen = 0;
 
 /* Command prefix lengths (string literal length without '\0') */
-#define TESTVAR_LENGTH      (sizeof("testvar=") - 1u)
-#define SET_TIME_LENGTH     (sizeof("set_time=") - 1u)
-#define SET_DATE_LENGTH     (sizeof("set_date=") - 1u)
+#define TESTVAR_LENGTH          (sizeof("testvar=") - 1u)
+#define SET_TIME_LENGTH         (sizeof("set_time=") - 1u)
+#define SET_DATE_LENGTH         (sizeof("set_date=") - 1u)
+#define EEPROM_WRITE_LENGTH     (sizeof("eeprom_write=") - 1u)
+#define EEPROM_READ_LENGTH      (sizeof("eeprom_read=") - 1u)
+
+#define EEPROM_READ_MAX_LEN     64u             /* max bytes per eeprom_read command */
+#define EEPROM_BYTES_PER_LINE   16u             /* bytes per output line             */
 
 /* Forward declarations of static helpers used by init_uart / ISR below */
 static void    uart_rx_buffer_push(uint8_t ch);
@@ -242,6 +248,138 @@ static boolean parse_uint(const char **p, unsigned *out)
     return TRUE;
 }
 
+/* Parse unsigned number: decimal (14), hex (0x0E) or binary (0b1110) */
+static boolean parse_num(const char **p, uint32 *out)
+{
+    uint32  base = 10u;
+    uint32  v    = 0u;
+    boolean any  = FALSE;
+
+    if (((*p)[0] == '0') && (((*p)[1] == 'x') || ((*p)[1] == 'X')))
+    {
+        base = 16u;
+        *p += 2;
+    }
+    else if (((*p)[0] == '0') && (((*p)[1] == 'b') || ((*p)[1] == 'B')))
+    {
+        base = 2u;
+        *p += 2;
+    }
+
+    for (;;)
+    {
+        char   c = **p;
+        uint32 d;
+
+        if ((c >= '0') && (c <= '9'))      { d = (uint32)(c - '0'); }
+        else if ((c >= 'a') && (c <= 'f')) { d = (uint32)(c - 'a') + 10u; }
+        else if ((c >= 'A') && (c <= 'F')) { d = (uint32)(c - 'A') + 10u; }
+        else                               { break; }
+
+        if (d >= base)
+        {
+            break;
+        }
+        if (v > ((0xFFFFFFFFu - d) / base))
+        {
+            return FALSE;                                       /* overflow */
+        }
+        v = (v * base) + d;
+        any = TRUE;
+        (*p)++;
+    }
+
+    if (any)
+    {
+        *out = v;
+    }
+    return any;
+}
+
+/* eeprom_write=ADDR:BYTE - write one byte and verify by reading it back */
+static void eeprom_cmd_write(const char *args)
+{
+    const char *p = args;
+    uint32      addr;
+    uint32      val;
+    uint8       byte;
+    uint8       check = 0;
+    char        resp[UART_TX_MSG_MAX_LEN];
+
+    if (!(parse_num(&p, &addr) && (*p++ == ':') &&
+          parse_num(&p, &val) && (*p == '\0') &&
+          (addr <= EEPROM5_MEMORY_ADDR_END) && (val <= 0xFFu)))
+    {
+        uart_send_string("ERR: eeprom_write=ADDR:BYTE\r\n");
+        return;
+    }
+
+    byte = (uint8)val;
+
+    if ((eeprom5_write(addr, &byte, 1u) != EEPROM5_OK) ||
+        (eeprom5_read(addr, &check, 1u) != EEPROM5_OK))
+    {
+        uart_send_string("ERR: EEPROM access failed\r\n");
+        return;
+    }
+
+    if (check != byte)
+    {
+        (void)snprintf(resp, sizeof(resp), "ERR: verify @0x%05lX: wrote %02X, read %02X\r\n",
+                       (unsigned long)addr, (unsigned)byte, (unsigned)check);
+    }
+    else
+    {
+        (void)snprintf(resp, sizeof(resp), "EEPROM[0x%05lX] = 0x%02X\r\n",
+                       (unsigned long)addr, (unsigned)byte);
+    }
+    uart_send_string(resp);
+}
+
+/* eeprom_read=ADDR:LEN - read LEN bytes, print as hex dump (16 bytes per line) */
+static void eeprom_cmd_read(const char *args)
+{
+    const char *p = args;
+    uint32      addr;
+    uint32      len;
+    uint8       data[EEPROM_BYTES_PER_LINE];
+    char        line[UART_TX_MSG_MAX_LEN];
+
+    if (!(parse_num(&p, &addr) && (*p++ == ':') &&
+          parse_num(&p, &len) && (*p == '\0') &&
+          (len >= 1u) && (len <= EEPROM_READ_MAX_LEN) &&
+          (addr <= EEPROM5_MEMORY_ADDR_END) && (len <= (EEPROM5_MEMORY_SIZE - addr))))
+    {
+        uart_send_string("ERR: eeprom_read=ADDR:LEN (LEN 1-64)\r\n");
+        return;
+    }
+
+    while (len > 0u)
+    {
+        uint32 chunk = (len > EEPROM_BYTES_PER_LINE) ? EEPROM_BYTES_PER_LINE : len;
+        uint32 i;
+        int    k;
+
+        if (eeprom5_read(addr, data, chunk) != EEPROM5_OK)
+        {
+            uart_send_string("ERR: EEPROM access failed\r\n");
+            return;
+        }
+
+        /* "0000E: A5 42 ..." -> max 6 + 16*3 + 2 = 56 chars, fits in one UART message */
+        k = snprintf(line, sizeof(line), "%05lX:", (unsigned long)addr);
+        for (i = 0; i < chunk; i++)
+        {
+            k += snprintf(line + k, sizeof(line) - (size_t)k, " %02X", (unsigned)data[i]);
+        }
+        k += snprintf(line + k, sizeof(line) - (size_t)k, "\r\n");
+        uart_send_msg(line, (uint16_t)k);
+
+        addr += chunk;
+        len  -= chunk;
+    }
+}
+
 void uart_process_command(const char *cmd)
 {
     {
@@ -262,7 +400,7 @@ void uart_process_command(const char *cmd)
         }
     }
 
-    if (strncmp(cmd, "testvar=", TESTVAR_LENGTH) == 0)          /* testvar=[-]N */
+    if (strncmp(cmd, "testvar=", TESTVAR_LENGTH) == 0)
     {
         const char *numStr = cmd + TESTVAR_LENGTH;
         sint32 sign   = 1;
@@ -298,7 +436,7 @@ void uart_process_command(const char *cmd)
     {
         rtc_print_date();
     }
-    else if (strncmp(cmd, "set_time=", SET_TIME_LENGTH) == 0)   /* set_time=HH:MM:SS */
+    else if (strncmp(cmd, "set_time=", SET_TIME_LENGTH) == 0)           /* set_time=HH:MM:SS */
     {
         const char *p = cmd + SET_TIME_LENGTH;
         unsigned h, m, s;
@@ -307,21 +445,15 @@ void uart_process_command(const char *cmd)
             parse_uint(&p, &m) && (*p++ == ':') &&
             parse_uint(&p, &s) && (h < 24) && (m < 60) && (s < 60))
         {
-            if (rtc_set_time((uint8)h, (uint8)m, (uint8)s))
-            {
-                rtc_print_time();
-            }
-            else
-            {
-                uart_send_string("ERR: RTC write failed\r\n");
-            }
+            rtc_set_time((uint8)h, (uint8)m, (uint8)s);
+            rtc_print_time();
         }
         else
         {
             uart_send_string("ERR: set_time=HH:MM:SS\r\n");
         }
     }
-    else if (strncmp(cmd, "set_date=", SET_DATE_LENGTH) == 0)   /* set_date=DD.MM.YYYY */
+    else if (strncmp(cmd, "set_date=", SET_DATE_LENGTH) == 0)           /* set_date=DD.MM.YYYY */
     {
         const char *p = cmd + SET_DATE_LENGTH;
         unsigned d, mo, y;
@@ -336,6 +468,14 @@ void uart_process_command(const char *cmd)
         {
             uart_send_string("ERR: set_date=DD.MM.YYYY\r\n");
         }
+    }
+    else if (strncmp(cmd, "eeprom_write=", EEPROM_WRITE_LENGTH) == 0)   /* eeprom_write=ADDR:BYTE */
+    {
+        eeprom_cmd_write(cmd + EEPROM_WRITE_LENGTH);
+    }
+    else if (strncmp(cmd, "eeprom_read=", EEPROM_READ_LENGTH) == 0)     /* eeprom_read=ADDR:LEN */
+    {
+        eeprom_cmd_read(cmd + EEPROM_READ_LENGTH);
     }
     else if (strcmp(cmd, "regs") == 0)
     {

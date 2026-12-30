@@ -39,6 +39,7 @@
 #include "MCMCAN.h"
 #include "App_SystemInit.h"
 #include "App_Rtc.h"
+#include "eeprom5.h"
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -51,8 +52,7 @@
 #define RTC_DEFAULT_MONTH       1
 #define RTC_DEFAULT_YEAR        2001
 
-#define RTC_OSC_STARTUP_MS      1000u       /* wait for RTC oscillator start-up after writing defaults */
-#define RTC_DEFAULTS_RETRIES    3u          /* max attempts to write defaults and start the oscillator */
+#define RTC_POWER_UP_DELAY_MS   1000u       /* RTC oscillator start-up time after cold power-up */
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
@@ -62,7 +62,7 @@ QueueHandle_t g_canRxQueue = NULL;
 
 static boolean g_rtcInitOk         = FALSE;
 static boolean g_rtcDefaultsLoaded = FALSE;
-static boolean g_rtcDefaultsFailed = FALSE;
+static boolean g_eeprom5InitOk     = FALSE;
 
 /*********************************************************************************************************************/
 /*---------------------------------------------Function Implementations----------------------------------------------*/
@@ -84,32 +84,9 @@ void hw_init_minimal(void)
     IfxCpu_waitEvent(&g_cpuSyncEvent, 1);
 }
 
-/* Write default time/date and verify that the RTC is counting.
- * Right after cold power-up the RTC oscillator is not ready yet, so the first write does not start it
- * (OF is set again and the time stays frozen). Writing again after the start-up time works. */
-static boolean rtc_load_defaults(void)
-{
-    uint8 attempt;
-
-    for (attempt = 0; attempt < RTC_DEFAULTS_RETRIES; attempt++)
-    {
-        if (rtc_set_time(RTC_DEFAULT_HOURS, RTC_DEFAULT_MINUTES, RTC_DEFAULT_SECONDS) &&
-            rtc_set_date(RTC_DEFAULT_DAY, RTC_DEFAULT_MONTH, RTC_DEFAULT_YEAR))
-        {
-            vTaskDelay(pdMS_TO_TICKS(RTC_OSC_STARTUP_MS));
-
-            if (rtc_is_running())
-            {
-                return TRUE;
-            }
-        }
-    }
-    return FALSE;
-}
-
 /* Initialize all drivers, peripherals and external devices.
  * NOTE: everything used by application tasks must be ready BEFORE the first call that can block
- * (RTC/I2C uses vTaskDelay, which lets lower priority tasks run). */
+ * (vTaskDelay, RTC/I2C retry on NAK), because blocking lets lower priority tasks run. */
 static void init_drivers_and_devices(void)
 {
     #if (CAN_MODE != LOOPBACK)
@@ -127,14 +104,22 @@ static void init_drivers_and_devices(void)
     /* Initialize UART module */
     init_uart();
 
-    /* Initialize I2C master (init_I2C_module) + RTC 3 Click - may block (vTaskDelay on NAK) */
+    /* Initialize QSPI2 master (initQSPI) + EEPROM 5 Click */
+    g_eeprom5InitOk = (eeprom5_init() == EEPROM5_OK) ? TRUE : FALSE;
+
+    /* Let the RTC oscillator start after cold power-up - otherwise the default time written below
+     * does not start the counter (OF is set again and the time stays frozen) */
+    vTaskDelay(pdMS_TO_TICKS(RTC_POWER_UP_DELAY_MS));
+
+    /* Initialize I2C master (init_I2C_module) + RTC 3 Click */
     g_rtcInitOk = rtc_init();
 
-    /* First power-up / loss of backup supply -> write initial time and date and make sure the RTC counts */
+    /* First power-up / loss of backup supply -> write initial time and date */
     if (g_rtcInitOk && !rtc_time_valid())
     {
-        g_rtcDefaultsLoaded = rtc_load_defaults();
-        g_rtcDefaultsFailed = !g_rtcDefaultsLoaded;
+        rtc_set_time(RTC_DEFAULT_HOURS, RTC_DEFAULT_MINUTES, RTC_DEFAULT_SECONDS);
+        rtc_set_date(RTC_DEFAULT_DAY, RTC_DEFAULT_MONTH, RTC_DEFAULT_YEAR);
+        g_rtcDefaultsLoaded = TRUE;
     }
 }
 
@@ -161,10 +146,6 @@ void task_system_init(void *arg)
     {
         uart_send_string("RTC: init failed (no ACK)\r\n");
     }
-    else if (g_rtcDefaultsFailed)
-    {
-        uart_send_string("RTC: defaults written, but oscillator not running\r\n");
-    }
     else if (g_rtcDefaultsLoaded)
     {
         uart_send_string("RTC: time was not set, defaults loaded\r\n");
@@ -172,6 +153,16 @@ void task_system_init(void *arg)
     else
     {
         uart_send_string("RTC OK\r\n");
+    }
+
+    /* EEPROM status */
+    if (g_eeprom5InitOk)
+    {
+        uart_send_string("EEPROM OK\r\n");
+    }
+    else
+    {
+        uart_send_string("EEPROM: init failed (no response)\r\n");
     }
 
     /* Delete self - initialization task is no longer needed */
